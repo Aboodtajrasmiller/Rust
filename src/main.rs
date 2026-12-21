@@ -268,3 +268,170 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::file_tailer::truncate_utf8;
+    use crate::collector::syslog::parse_syslog_datagram;
+    use crate::engine::window::SlidingWindowTracker;
+    use crate::models::{
+        AlertStatus, CanonicalEvent, IncidentCase, IncidentStatus, RawEvent, SecurityAlert,
+        Severity, SourceType,
+    };
+    use crate::reporter::csv_export::render_csv_report;
+    use crate::storage::audit_repo;
+    use crate::storage::events_repo::EventFilter;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    #[test]
+    fn sliding_window_counts_and_evicts() {
+        let mut tracker = SlidingWindowTracker::new(2);
+        let now = Utc::now();
+        assert_eq!(tracker.record_and_count("R1", "1.1.1.1", now, 60), 1);
+        assert_eq!(tracker.record_and_count("R1", "1.1.1.1", now, 60), 2);
+        assert_eq!(tracker.record_and_count("R1", "2.2.2.2", now, 60), 1);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.record_and_count("R1", "3.3.3.3", now, 60), 1);
+        assert_eq!(tracker.len(), 2);
+        tracker.reset("R1", "3.3.3.3");
+        assert!(tracker.len() <= 1);
+    }
+
+    #[test]
+    fn syslog_parses_rfc3164_and_rfc5424() {
+        let ev3164 = parse_syslog_datagram(
+            "<34>Dec 20 11:20:01 web01 sshd[1234]: Failed password for root from 203.0.113.5 port 22",
+            "10.0.0.1".into(),
+            "syslog-udp",
+        );
+        assert_eq!(ev3164.host.as_deref(), Some("web01"));
+        assert_eq!(ev3164.service.as_deref(), Some("sshd"));
+        assert_eq!(ev3164.pid, Some(1234));
+        assert!(ev3164.raw_message.contains("Failed password"));
+
+        let ev5424 = parse_syslog_datagram(
+            "<165>1 2026-12-20T11:20:01Z fw01 kernel - - - [meta k=\"v\"] DROP IN=eth0 SRC=198.51.100.9",
+            "10.0.0.2".into(),
+            "syslog-tcp",
+        );
+        assert_eq!(ev5424.host.as_deref(), Some("fw01"));
+        assert_eq!(ev5424.service.as_deref(), Some("kernel"));
+        assert!(ev5424.raw_message.contains("DROP IN=eth0"));
+    }
+
+    #[test]
+    fn utf8_truncation_respects_char_boundaries() {
+        let s = "hi-🚀-ok";
+        assert_eq!(truncate_utf8(s, 3), "hi-");
+        assert_eq!(truncate_utf8(s, 5), "hi-");
+        assert_eq!(truncate_utf8(s, 7), "hi-🚀");
+        assert_eq!(truncate_utf8(s, 100), s);
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formula_injection() {
+        let now = Utc::now();
+        let alert = SecurityAlert {
+            id: Some(1),
+            uuid: Uuid::new_v4().to_string(),
+            event_id: "ev-1".into(),
+            timestamp: now,
+            rule_id: "RULE-1".into(),
+            rule_name: "=cmd|' /C calc'!A0".into(),
+            severity: Severity::High,
+            base_severity: Severity::High,
+            risk_score: 75,
+            mitre_tactic: "Initial Access".into(),
+            mitre_id: "T1190".into(),
+            src_ip: Some("203.0.113.10".into()),
+            ip_scope: Some("PUBLIC_WAN".into()),
+            ioc_label: None,
+            user: Some("+admin".into()),
+            source_name: "syslog-udp".into(),
+            hit_count: 1,
+            incident_id: None,
+            status: AlertStatus::New,
+            assignee: None,
+            analyst_notes: Some("@SUM(1+1)".into()),
+            raw_log: "-danger".into(),
+            updated_at: now,
+        };
+        let csv = render_csv_report(&[alert]);
+        assert!(csv.contains("\"'=cmd|' /C calc'!A0\""));
+        assert!(csv.contains("\"'+admin\""));
+        assert!(csv.contains("\"'@SUM(1+1)\""));
+        assert!(csv.contains("\"'-danger\""));
+    }
+
+    #[test]
+    fn sqlite_batch_search_incident_and_audit_flow() {
+        let db = Database::open_in_memory().unwrap();
+        let raw = RawEvent {
+            source_type: SourceType::Syslog,
+            source_name: "syslog-udp".into(),
+            host: Some("node-1".into()),
+            service: Some("sshd".into()),
+            pid: Some(42),
+            raw_message: "Failed password for invalid user admin from 203.0.113.42".into(),
+            received_at: Utc::now(),
+        };
+        let mut ev = CanonicalEvent::from_raw(raw, "node-1");
+        ev.src_ip = Some("203.0.113.42".into());
+        ev.user = Some("admin".into());
+        ev.action = Some("ssh_login".into());
+        let ev_id = ev.event_id.clone();
+
+        assert_eq!(events_repo::insert_events_batch(&db, &[ev]).unwrap(), 1);
+        assert_eq!(events_repo::count_events(&db).unwrap(), 1);
+        assert!(events_repo::get_event_by_id(&db, &ev_id).unwrap().is_some());
+
+        let found = events_repo::search_events(
+            &db,
+            &EventFilter {
+                limit: 10,
+                src_ip: Some("203.0.113.42".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+
+        let now = Utc::now();
+        let inc = IncidentCase {
+            id: "INC-20261221-0001".into(),
+            title: "SSH Brute Force".into(),
+            severity: Severity::High,
+            risk_score: 80,
+            status: IncidentStatus::Open,
+            primary_actor_ip: Some("203.0.113.42".into()),
+            primary_user: Some("admin".into()),
+            tactics: vec!["Credential Access".into()],
+            alert_count: 3,
+            first_seen: now,
+            last_seen: now,
+            summary: Some("Initial detection".into()),
+            updated_at: now,
+        };
+        incidents_repo::upsert_incident(&db, &inc).unwrap();
+        assert_eq!(incidents_repo::next_incident_seq_for_date(&db, "20261221").unwrap(), 2);
+        assert!(incidents_repo::update_incident(
+            &db,
+            &inc.id,
+            Some(IncidentStatus::Investigating),
+            None
+        )
+        .unwrap());
+        // Upsert on conflict must preserve analyst-updated status
+        incidents_repo::upsert_incident(&db, &inc).unwrap();
+        let loaded = incidents_repo::get_incident_by_id(&db, &inc.id).unwrap().unwrap();
+        assert_eq!(loaded.status, IncidentStatus::Investigating);
+        assert_eq!(incidents_repo::count_open_incidents(&db).unwrap(), 1);
+
+        audit_repo::record_audit(&db, "alice", "UPDATE_INCIDENT", &inc.id, None).unwrap();
+        let audits = audit_repo::list_audit_entries(&db, 10).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].actor, "alice");
+    }
+}

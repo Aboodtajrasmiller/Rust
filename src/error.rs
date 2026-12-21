@@ -24,6 +24,7 @@ pub enum SentinelError {
         source: regex::Error,
     },
 
+    #[allow(dead_code)]
     #[error("Collector '{name}' failed: {message}")]
     Collector { name: String, message: String },
 

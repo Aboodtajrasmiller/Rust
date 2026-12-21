@@ -4,6 +4,7 @@ use crate::storage::Database;
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 
+#[allow(dead_code)]
 pub fn next_incident_seq_for_date(db: &Database, date_tag: &str) -> Result<u64> {
     let conn = db.conn();
     let prefix = format!("INC-{}-%", date_tag);
