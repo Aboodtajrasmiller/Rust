@@ -351,7 +351,7 @@ fn default_cooldown() -> i64 { 30 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum WsEnvelope {
-    Alert(SecurityAlert),
+    Alert(Box<SecurityAlert>),
     IncidentUpdated(IncidentCase),
     Telemetry {
         eps: f64,

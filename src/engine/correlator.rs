@@ -21,8 +21,17 @@ pub struct KillChainCorrelator {
 }
 
 impl KillChainCorrelator {
+    #[allow(dead_code)]
     pub fn new(ttl_secs: i64) -> Self {
-        Self { timelines: HashMap::new(), ttl_secs, seq: 1 }
+        Self::with_initial_seq(ttl_secs, 1)
+    }
+
+    pub fn with_initial_seq(ttl_secs: i64, initial_seq: u64) -> Self {
+        Self {
+            timelines: HashMap::new(),
+            ttl_secs,
+            seq: initial_seq.max(1),
+        }
     }
     pub fn correlate(&mut self, actor_ip: &str, user: Option<&str>, tactic: &str, severity: Severity, now: DateTime<Utc>) -> Option<IncidentCase> {
         let entry = self.timelines.entry(actor_ip.to_string()).or_insert_with(|| ActorTimeline {

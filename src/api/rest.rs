@@ -1,7 +1,8 @@
 use crate::api::AppState;
 use crate::collector::simulator::run_attack_simulation;
+use crate::collector::try_emit;
 use crate::engine::rule_loader::{load_rules_dir, CompiledRule};
-use crate::models::{AlertStatus, IncidentStatus, RuleDefinition};
+use crate::models::{AlertStatus, IncidentStatus, RawEvent, RuleDefinition, SourceType};
 use crate::reporter::{csv_export, markdown};
 use crate::storage::events_repo::EventFilter;
 use crate::storage::{alerts_repo, audit_repo, events_repo, incidents_repo, rules_repo};
@@ -11,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse},
     Json,
 };
+use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -47,7 +49,7 @@ pub async fn stats_handler(State(state): State<AppState>) -> impl IntoResponse {
         *mitre_counts.entry(a.mitre_tactic.clone()).or_insert(0) += 1;
     }
     let mut top_ips: Vec<(String, usize)> = ip_counts.into_iter().collect();
-    top_ips.sort_by(|a, b| b.1.cmp(&a.1));
+    top_ips.sort_by_key(|a| std::cmp::Reverse(a.1));
     top_ips.truncate(10);
     let uptime = state.start_time.elapsed().as_secs_f64().max(1.0);
     let (ingested, dropped) = state.metrics.snapshot();
@@ -157,7 +159,7 @@ pub async fn triage_alert_handler(
         payload.assignee.clone(),
         payload.analyst_notes.clone(),
     ) {
-        Ok(()) => {
+        Ok(true) => {
             let _ = audit_repo::record_audit(
                 &state.db,
                 &actor,
@@ -171,6 +173,7 @@ pub async fn triage_alert_handler(
             );
             (StatusCode::OK, Json(json!({ "ok": true, "id": id }))).into_response()
         }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Alert not found" }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -270,11 +273,20 @@ pub async fn add_rule_handler(
 
 pub async fn reload_rules_handler(State(state): State<AppState>) -> impl IntoResponse {
     match load_rules_dir(&state.rules_dir) {
-        Ok(fresh) => {
-            let count = fresh.len();
+        Ok(mut fresh) => {
             for r in &fresh {
                 let _ = rules_repo::upsert_rule(&state.db, &r.def, false);
             }
+            if let Ok(custom) = rules_repo::list_custom_rules(&state.db) {
+                for def in custom {
+                    if !fresh.iter().any(|r| r.def.id == def.id) {
+                        if let Ok(compiled) = CompiledRule::compile(def) {
+                            fresh.push(compiled);
+                        }
+                    }
+                }
+            }
+            let count = fresh.len();
             *state.rules.write().await = fresh;
             let _ = audit_repo::record_audit(
                 &state.db,
@@ -340,6 +352,47 @@ pub async fn simulate_handler(State(state): State<AppState>) -> impl IntoRespons
         run_attack_simulation(tx, metrics, 250).await;
     });
     (StatusCode::ACCEPTED, Json(json!({ "ok": true, "message": "Simulation started" })))
+}
+
+#[derive(Deserialize)]
+pub struct IngestPayload {
+    pub raw_message: String,
+    pub source_name: Option<String>,
+    pub host: Option<String>,
+    pub service: Option<String>,
+    pub pid: Option<u32>,
+}
+
+pub async fn ingest_event_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<IngestPayload>,
+) -> impl IntoResponse {
+    let message = payload.raw_message.trim();
+    if message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "raw_message cannot be empty" })),
+        )
+            .into_response();
+    }
+    let event = RawEvent {
+        source_type: SourceType::Api,
+        source_name: payload.source_name.unwrap_or_else(|| "api-ingest".into()),
+        host: payload.host,
+        service: payload.service,
+        pid: payload.pid,
+        raw_message: message.to_string(),
+        received_at: Utc::now(),
+    };
+    if try_emit(&state.raw_tx, event, &state.metrics) {
+        (StatusCode::ACCEPTED, Json(json!({ "ok": true, "accepted": true }))).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Ingestion pipeline is full or unavailable" })),
+        )
+            .into_response()
+    }
 }
 
 pub async fn export_markdown_handler(State(state): State<AppState>) -> impl IntoResponse {
