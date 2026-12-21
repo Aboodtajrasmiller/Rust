@@ -21,6 +21,7 @@ use crate::engine::DetectionEngine;
 use crate::intel::IocStore;
 use crate::models::{CanonicalEvent, WsEnvelope};
 use crate::reporter::jsonl::append_jsonl_alert;
+use crate::reporter::webhook::WebhookDispatcher;
 use crate::storage::{alerts_repo, events_repo, incidents_repo, rules_repo, Database};
 use clap::Parser;
 use std::path::PathBuf;
@@ -203,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
     let batch_size = cfg.storage.batch_insert_size.max(1);
     let mut event_batch: Vec<CanonicalEvent> = Vec::with_capacity(batch_size);
     let jsonl_path = cfg.alerts.jsonl_output.clone();
+    let webhook = WebhookDispatcher::from_config(&cfg.alerts.webhook_url, &cfg.alerts.webhook_min_severity);
     let default_host = cfg.general.node_name.clone();
 
     info!("Rust Sentinel Enterprise v2.1.0 pipeline active. Press Ctrl+C to stop.");
@@ -260,6 +262,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                     if let Err(e) = append_jsonl_alert(&jsonl_path, &alert) {
                         error!(error = %e, "Failed to append JSONL alert");
+                    }
+                    if let Some(ref wh) = webhook {
+                        wh.spawn_send(alert.clone());
                     }
                     let _ = ws_tx.send(WsEnvelope::Alert(alert));
                 }
