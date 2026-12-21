@@ -53,3 +53,18 @@ pub fn list_persisted_rules(db: &Database) -> Result<Vec<(RuleDefinition, u64, O
     }
     Ok(out)
 }
+
+pub fn list_custom_rules(db: &Database) -> Result<Vec<RuleDefinition>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare(
+        "SELECT definition_json FROM rules WHERE is_custom = 1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(def) = serde_json::from_str::<RuleDefinition>(&row?) {
+            out.push(def);
+        }
+    }
+    Ok(out)
+}

@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/reload", post(rest::reload_rules_handler))
         .route("/api/rules/test", post(rest::test_rule_regex_handler))
         .route("/api/simulate", post(rest::simulate_handler))
+        .route("/api/ingest", post(rest::ingest_event_handler))
         .route("/api/export/markdown", get(rest::export_markdown_handler))
         .route("/api/export/csv", get(rest::export_csv_handler))
         .route("/ws/live", get(ws::ws_live_handler))

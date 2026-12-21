@@ -43,9 +43,17 @@ pub fn list_recent_alerts(db: &Database, limit: usize) -> Result<Vec<SecurityAle
     Ok(out)
 }
 
-pub fn update_alert_triage(db: &Database, id: i64, status: Option<AlertStatus>, assignee: Option<String>, notes: Option<String>) -> Result<()> {
+pub fn update_alert_triage(db: &Database, id: i64, status: Option<AlertStatus>, assignee: Option<String>, notes: Option<String>) -> Result<bool> {
     let conn = db.conn();
     let now = Utc::now().to_rfc3339();
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM alerts WHERE id = ?1)",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
     if let Some(st) = status {
         conn.execute("UPDATE alerts SET status = ?1, updated_at = ?2 WHERE id = ?3", params![st.to_string(), now, id])?;
     }
@@ -55,5 +63,5 @@ pub fn update_alert_triage(db: &Database, id: i64, status: Option<AlertStatus>, 
     if let Some(n) = notes {
         conn.execute("UPDATE alerts SET analyst_notes = ?1, updated_at = ?2 WHERE id = ?3", params![n, now, id])?;
     }
-    Ok(())
+    Ok(true)
 }

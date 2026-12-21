@@ -1,4 +1,4 @@
-use crate::collector::{try_emit, CollectorMetrics};
+use crate::collector::{try_emit, CollectorMetrics, CollectorRegistry};
 use crate::models::{RawEvent, SourceType};
 use chrono::{TimeZone, Utc};
 use serde_json::Value;
@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 pub async fn run_journald_collector(
     tx: Sender<RawEvent>,
     metrics: Arc<CollectorMetrics>,
+    collectors: CollectorRegistry,
     backfill_lines: usize,
 ) {
     let mut backoff_secs = 1u64;
@@ -31,15 +32,24 @@ pub async fn run_journald_collector(
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, backoff_secs, "Failed to spawn journalctl; retrying");
+                collectors
+                    .set_status("journald", "ERROR", Some(format!("journalctl spawn failed: {}", e)))
+                    .await;
                 sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(30);
                 continue;
             }
         };
         backoff_secs = 1;
+        collectors
+            .set_status("journald", "ACTIVE", Some("Streaming systemd-journald".into()))
+            .await;
 
         let Some(stdout) = child.stdout.take() else {
             error!("Failed to capture journalctl stdout");
+            collectors
+                .set_status("journald", "ERROR", Some("Failed to capture journalctl stdout".into()))
+                .await;
             let _ = child.kill().await;
             sleep(Duration::from_secs(5)).await;
             continue;
@@ -52,6 +62,9 @@ pub async fn run_journald_collector(
             match reader.read_line(&mut line).await {
                 Ok(0) => {
                     warn!("journalctl stream ended (EOF); restarting");
+                    collectors
+                        .set_status("journald", "ERROR", Some("journalctl stream ended (EOF); restarting".into()))
+                        .await;
                     break;
                 }
                 Ok(_) => {
@@ -64,6 +77,9 @@ pub async fn run_journald_collector(
                 }
                 Err(e) => {
                     error!(error = %e, "Error reading journalctl stdout");
+                    collectors
+                        .set_status("journald", "ERROR", Some(format!("journalctl read error: {}", e)))
+                        .await;
                     break;
                 }
             }

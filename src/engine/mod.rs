@@ -27,12 +27,22 @@ pub struct DetectionEngine {
 }
 
 impl DetectionEngine {
+    #[allow(dead_code)]
     pub fn new(rules: Arc<RwLock<Vec<CompiledRule>>>, intel: Arc<RwLock<IocStore>>, cfg: &EngineConfig) -> Self {
+        Self::new_with_incident_seq(rules, intel, cfg, 1)
+    }
+
+    pub fn new_with_incident_seq(
+        rules: Arc<RwLock<Vec<CompiledRule>>>,
+        intel: Arc<RwLock<IocStore>>,
+        cfg: &EngineConfig,
+        initial_incident_seq: u64,
+    ) -> Self {
         Self {
             rules, intel,
             windows: SlidingWindowTracker::new(cfg.max_tracked_windows),
             dedup: CooldownTracker::new(),
-            correlator: KillChainCorrelator::new(cfg.correlation_ttl_secs),
+            correlator: KillChainCorrelator::with_initial_seq(cfg.correlation_ttl_secs, initial_incident_seq),
             prior_hits: HashMap::new(),
             prior_ttl_secs: cfg.correlation_ttl_secs,
         }
@@ -55,7 +65,8 @@ impl DetectionEngine {
         for rule in rules_guard.iter() {
             if !rule.def.enabled { continue; }
             let matched = rule.regex.is_match(&event.raw_message)
-                || event.http_path.as_deref().map(|p| rule.regex.is_match(p)).unwrap_or(false);
+                || event.http_path.as_deref().map(|p| rule.regex.is_match(p)).unwrap_or(false)
+                || event.http_user_agent.as_deref().map(|ua| rule.regex.is_match(ua)).unwrap_or(false);
             if !matched { continue; }
 
             if let Some(ref req_id) = rule.def.requires_prior_rule {
