@@ -1,0 +1,7 @@
+[
+  { "indicator": "185.220.101.45", "ioc_type": "ip", "reputation": "MALICIOUS", "category": "TOR Exit Node / Brute-Force Actor", "confidence": 92 },
+  { "indicator": "45.33.32.156", "ioc_type": "ip", "reputation": "SUSPICIOUS", "category": "Known Automated Web Scanner", "confidence": 80 },
+  { "indicator": "203.0.113.99", "ioc_type": "ip", "reputation": "MALICIOUS", "category": "Simulated Red-Team C2 Host", "confidence": 95 },
+  { "indicator": "sqlmap", "ioc_type": "user_agent", "reputation": "MALICIOUS", "category": "Automated SQL Injection Tool", "confidence": 98 },
+  { "indicator": "nikto", "ioc_type": "user_agent", "reputation": "SUSPICIOUS", "category": "Web Vulnerability Scanner", "confidence": 85 }
+]

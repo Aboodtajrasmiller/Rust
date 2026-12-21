@@ -1,0 +1,71 @@
+[
+  {
+    "id": "AUTH-SSH-001",
+    "enabled": true,
+    "name": "SSH Brute-Force / Credential Stuffing",
+    "description": "Detects repeated failed SSH password attempts from the same source IP.",
+    "severity": "HIGH",
+    "mitre": { "tactic": "Credential Access", "technique_id": "T1110.001", "technique_name": "Brute Force: Password Guessing", "sub_technique_id": "001" },
+    "pattern": "(?i)Failed (?:password|publickey) for (?:invalid user )?(?P<user>\\S+) from (?P<ip>[0-9a-fA-F:.]+)",
+    "threshold": 3,
+    "window_secs": 60,
+    "cooldown_secs": 30,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Verify whether source IP is authorized.",
+      "Block offending IP via UFW or fail2ban if unauthorized.",
+      "Enforce SSH key-only authentication and disable root password login."
+    ]
+  },
+  {
+    "id": "AUTH-SSH-002",
+    "enabled": true,
+    "name": "Successful SSH Login After Brute-Force",
+    "description": "High-fidelity alert triggered when a login succeeds after prior SSH failures from the same IP.",
+    "severity": "CRITICAL",
+    "mitre": { "tactic": "Initial Access", "technique_id": "T1078", "technique_name": "Valid Accounts", "sub_technique_id": null },
+    "pattern": "(?i)Accepted (?:password|publickey) for (?P<user>\\S+) from (?P<ip>[0-9a-fA-F:.]+)",
+    "threshold": 1,
+    "window_secs": 120,
+    "cooldown_secs": 60,
+    "requires_prior_rule": "AUTH-SSH-001",
+    "recommended_actions": [
+      "Immediately inspect active SSH sessions (who / w / ss -tnp).",
+      "Rotate credentials and inspect authorized_keys for the compromised account.",
+      "Isolate host if unauthorized post-exploitation activity is observed."
+    ]
+  },
+  {
+    "id": "AUTH-SSH-003",
+    "enabled": true,
+    "name": "SSH Invalid User Enumeration",
+    "description": "Detects SSH connection attempts targeting non-existent system usernames.",
+    "severity": "LOW",
+    "mitre": { "tactic": "Reconnaissance", "technique_id": "T1595", "technique_name": "Active Scanning", "sub_technique_id": null },
+    "pattern": "(?i)Invalid user (?P<user>\\S+) from (?P<ip>[0-9a-fA-F:.]+)",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 30,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Correlate with subsequent brute-force or successful login events.",
+      "Consider moving SSH behind VPN or rate-limiting port 22."
+    ]
+  },
+  {
+    "id": "AUTH-PAM-001",
+    "enabled": true,
+    "name": "PAM Authentication Failure",
+    "description": "Detects local or remote authentication failures recorded by PAM.",
+    "severity": "MEDIUM",
+    "mitre": { "tactic": "Credential Access", "technique_id": "T1110", "technique_name": "Brute Force", "sub_technique_id": null },
+    "pattern": "(?i)authentication failure",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 15,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Confirm whether the user mistyped a password or an unauthorized login was attempted."
+    ]
+  }
+]

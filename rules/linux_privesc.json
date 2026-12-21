@@ -1,0 +1,70 @@
+[
+  {
+    "id": "SYS-001",
+    "enabled": true,
+    "name": "Privilege Escalation via Sudo",
+    "description": "Matches Parrot OS / Debian sudo COMMAND= executions and root PAM sessions.",
+    "severity": "MEDIUM",
+    "mitre": { "tactic": "Privilege Escalation", "technique_id": "T1548.003", "technique_name": "Sudo and Sudo Caching", "sub_technique_id": "003" },
+    "pattern": "(?i)(?:sudo(?:\\[\\d+\\])?:.*)?(?:COMMAND=|session opened for user root)",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 5,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Verify the executed command matches authorized administration activity.",
+      "Inspect /etc/sudoers for unauthorized NOPASSWD entries."
+    ]
+  },
+  {
+    "id": "SYS-002",
+    "enabled": true,
+    "name": "Account / Persistence Creation (useradd/usermod)",
+    "description": "Detects creation of new local users or privilege group modifications.",
+    "severity": "HIGH",
+    "mitre": { "tactic": "Persistence", "technique_id": "T1136.001", "technique_name": "Create Account: Local Account", "sub_technique_id": "001" },
+    "pattern": "(?i)(?:new user: name=|add '[^']+' to group '(?:sudo|wheel|root|docker)')",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 15,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Check /etc/passwd and /etc/group for unexpected UID 0 or sudo accounts.",
+      "Lock or delete unauthorized accounts immediately."
+    ]
+  },
+  {
+    "id": "SYS-003",
+    "enabled": true,
+    "name": "Sensitive System File Permission Change",
+    "description": "Detects dangerous chmod/chown modifications on /etc/shadow, /etc/passwd, or sudoers.",
+    "severity": "CRITICAL",
+    "mitre": { "tactic": "Privilege Escalation", "technique_id": "T1222.002", "technique_name": "File and Directory Permissions Modification", "sub_technique_id": "002" },
+    "pattern": "(?i)(?:chmod|chown)\\s+.*(?:/etc/shadow|/etc/passwd|/etc/sudoers|authorized_keys)",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 15,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Restore secure permissions immediately (chmod 640 /etc/shadow).",
+      "Audit recent commands executed in the same shell session."
+    ]
+  },
+  {
+    "id": "EXEC-001",
+    "enabled": true,
+    "name": "Suspicious Remote Script Fetch (curl/wget piped to shell)",
+    "description": "Detects download-and-execute cradle patterns.",
+    "severity": "CRITICAL",
+    "mitre": { "tactic": "Execution", "technique_id": "T1059.004", "technique_name": "Unix Shell", "sub_technique_id": "004" },
+    "pattern": "(?i)(?:curl|wget)\\s+.*\\|\\s*(?:sh|bash|zsh)",
+    "threshold": 1,
+    "window_secs": 60,
+    "cooldown_secs": 30,
+    "requires_prior_rule": null,
+    "recommended_actions": [
+      "Block the remote hosting domain/IP and capture the script hash.",
+      "Check cron, systemd timers, and ~/.bashrc for persistence."
+    ]
+  }
+]

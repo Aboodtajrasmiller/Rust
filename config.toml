@@ -1,0 +1,43 @@
+[general]
+node_name = "parrot-soc-01"
+environment = "lab"
+log_level = "info"
+channel_capacity = 4096
+
+[storage]
+db_path = "./data/sentinel.db"
+retention_days_events = 14
+retention_days_alerts = 90
+batch_insert_size = 100
+batch_flush_ms = 250
+checkpoint_file = "./data/offsets.json"
+
+[collectors]
+enable_journald = true
+journald_backfill_lines = 100
+watch_files = []
+enable_syslog = false
+syslog_udp_bind = "0.0.0.0:5140"
+syslog_tcp_bind = "0.0.0.0:5141"
+
+[engine]
+rules_dir = "./rules"
+intel_file = "./intel/threat_intel.json"
+allowlist_file = "./intel/allowlist.json"
+correlation_ttl_secs = 600
+dedup_cooldown_secs = 30
+max_tracked_windows = 50000
+window_gc_interval_secs = 60
+
+[api]
+enabled = true
+bind_addr = "127.0.0.1:8080"
+# Leave empty to disable auth for local lab use, or set a secret token
+# (can also be provided via SENTINEL_API_TOKEN env var).
+api_token = ""
+cors_allowed_origins = ["http://127.0.0.1:8080", "http://localhost:8080"]
+
+[alerts]
+jsonl_output = "./data/alerts.jsonl"
+webhook_url = ""
+webhook_min_severity = "HIGH"

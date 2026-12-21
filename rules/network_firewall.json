@@ -1,0 +1,13 @@
+[
+  {
+    "id": "NET-001",
+    "enabled": true,
+    "name": "Firewall Rule Modification (UFW/iptables/nftables)",
+    "description": "Detects runtime firewall policy changes.",
+    "severity": "HIGH",
+    "mitre": { "tactic": "Defense Evasion", "technique_id": "T1562.004", "technique_name": "Disable or Modify System Firewall", "sub_technique_id": "004" },
+    "pattern": "(?i)(?:ufw|iptables|nftables).*(?:allow|deny|reject|delete|flush)",
+    "threshold": 1, "window_secs": 60, "cooldown_secs": 15, "requires_prior_rule": null,
+    "recommended_actions": ["Confirm change was part of an approved maintenance window."]
+  }
+]
