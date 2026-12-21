@@ -8,6 +8,7 @@ mod models;
 mod parser;
 mod reporter;
 mod storage;
+mod ui;
 
 use crate::api::AppState;
 use crate::collector::file_tailer::{run_file_tailer, CheckpointStore};
@@ -50,6 +51,8 @@ struct Cli {
     simulate_interval_ms: u64,
     #[arg(long)]
     bind: Option<String>,
+    #[arg(long)]
+    tui: bool,
     #[arg(long)]
     validate_rules: bool,
 }
@@ -207,9 +210,35 @@ async fn main() -> anyhow::Result<()> {
     let webhook = WebhookDispatcher::from_config(&cfg.alerts.webhook_url, &cfg.alerts.webhook_min_severity);
     let default_host = cfg.general.node_name.clone();
 
+    let mut shutdown_main = shutdown_rx.clone();
+    if cli.tui {
+        let db_tui = db.clone();
+        let m_tui = metrics.clone();
+        let col_tui = collectors.clone();
+        let stx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ui::run_tui(db_tui, m_tui, col_tui, start_time, stx).await {
+                error!(error = %e, "TUI exited with error");
+            }
+        });
+    }
+
     info!("Rust Sentinel Enterprise v2.1.0 pipeline active. Press Ctrl+C to stop.");
     loop {
         tokio::select! {
+            _ = shutdown_main.changed() => {
+                if *shutdown_main.borrow() {
+                    info!("Shutdown signal received from TUI; flushing pending events and checkpoints...");
+                    if !event_batch.is_empty() {
+                        if let Err(e) = events_repo::insert_events_batch(&db, &event_batch) {
+                            error!(error = %e, "Failed to flush final event batch");
+                        }
+                        event_batch.clear();
+                    }
+                    let _ = checkpoints.persist().await;
+                    break;
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 info!("Shutdown signal received; flushing pending events and checkpoints...");
                 let _ = shutdown_tx.send(true);
@@ -438,5 +467,125 @@ mod tests {
         let audits = audit_repo::list_audit_entries(&db, 10).unwrap();
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].actor, "alice");
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        use crate::api::server::constant_time_eq;
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-12"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn webhook_filters_severity_and_formats_payloads() {
+        let now = Utc::now();
+        let alert = SecurityAlert {
+            id: Some(7),
+            uuid: Uuid::new_v4().to_string(),
+            event_id: "ev-7".into(),
+            timestamp: now,
+            rule_id: "SSH-001".into(),
+            rule_name: "SSH Brute Force".into(),
+            severity: Severity::High,
+            base_severity: Severity::High,
+            risk_score: 80,
+            mitre_tactic: "Credential Access".into(),
+            mitre_id: "T1110".into(),
+            src_ip: Some("203.0.113.99".into()),
+            ip_scope: Some("PUBLIC_WAN".into()),
+            ioc_label: None,
+            user: Some("root".into()),
+            source_name: "syslog-udp".into(),
+            hit_count: 5,
+            incident_id: None,
+            status: AlertStatus::New,
+            assignee: None,
+            analyst_notes: None,
+            raw_log: "Failed password for root".into(),
+            updated_at: now,
+        };
+        assert!(WebhookDispatcher::from_config("", "HIGH").is_none());
+        let discord = WebhookDispatcher::from_config("https://discord.com/api/webhooks/1/a", "HIGH").unwrap();
+        assert!(discord.should_send(Severity::High));
+        assert!(discord.should_send(Severity::Critical));
+        assert!(!discord.should_send(Severity::Medium));
+        assert!(discord.build_payload(&alert).get("embeds").is_some());
+
+        let slack = WebhookDispatcher::from_config("https://hooks.slack.com/services/a/b/c", "LOW").unwrap();
+        assert!(slack.build_payload(&alert).get("text").is_some());
+
+        let generic = WebhookDispatcher::from_config("https://example.com/hook", "LOW").unwrap();
+        assert!(generic.build_payload(&alert).get("alert").is_some());
+    }
+
+    #[tokio::test]
+    async fn api_auth_middleware_and_security_headers() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let db = Database::open_in_memory().unwrap();
+        let (ws_tx, _) = broadcast::channel(16);
+        let (raw_tx, _) = mpsc::channel(16);
+        let state = AppState {
+            db,
+            rules: Arc::new(RwLock::new(Vec::new())),
+            ws_tx,
+            raw_tx,
+            metrics: Arc::new(CollectorMetrics::default()),
+            collectors: CollectorRegistry::default(),
+            start_time: Instant::now(),
+            rules_dir: "./rules".into(),
+            api_token: "super-secret-token".into(),
+            cors_allowed_origins: vec!["http://127.0.0.1:8080".into()],
+        };
+        let app = api::server::build_router(state);
+
+        // /api/health is public and includes security headers
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+
+        // /api/stats without token returns 401
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // /api/stats with Bearer token returns 200
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("authorization", "Bearer super-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // /api/stats with X-API-Key returns 200
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("x-api-key", "super-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
