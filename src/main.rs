@@ -165,9 +165,11 @@ async fn main() -> anyhow::Result<()> {
             ws_tx: ws_tx.clone(),
             raw_tx: raw_tx.clone(),
             metrics: metrics.clone(),
+            collectors: collectors.clone(),
             start_time,
             rules_dir: cfg.engine.rules_dir.clone(),
             api_token: cfg.api.api_token.clone(),
+            cors_allowed_origins: cfg.api.cors_allowed_origins.clone(),
         };
         tokio::spawn(async move {
             if let Err(e) = api::server::run_api_server(app_state, &bind_addr).await {
