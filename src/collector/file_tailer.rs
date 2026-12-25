@@ -190,3 +190,17 @@ pub async fn run_file_tailer(
 async fn stat_opt(path: &Path) -> Option<std::fs::Metadata> {
     fs::metadata(path).await.ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_utf8;
+
+    #[test]
+    fn utf8_truncation_respects_char_boundaries() {
+        let s = "hi-🚀-ok";
+        assert_eq!(truncate_utf8(s, 3), "hi-");
+        assert_eq!(truncate_utf8(s, 5), "hi-");
+        assert_eq!(truncate_utf8(s, 7), "hi-🚀");
+        assert_eq!(truncate_utf8(s, 100), s);
+    }
+}

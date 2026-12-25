@@ -1,14 +1,19 @@
 use crate::api::AppState;
-use crate::collector::simulator::run_attack_simulation;
+use crate::collector::simulator::run_distributed_attack_simulation;
 use crate::collector::try_emit;
 use crate::engine::rule_loader::{load_rules_dir, CompiledRule};
-use crate::models::{AlertStatus, IncidentStatus, RawEvent, RuleDefinition, SourceType};
+use crate::models::{
+    AgentBatchPayload, AgentHeartbeatPayload, AlertStatus, IncidentStatus, RawEvent,
+    RuleDefinition, SourceType,
+};
 use crate::reporter::{csv_export, markdown};
 use crate::storage::events_repo::EventFilter;
-use crate::storage::{alerts_repo, audit_repo, events_repo, incidents_repo, rules_repo};
+use crate::storage::{
+    agents_repo, alerts_repo, audit_repo, events_repo, incidents_repo, quarantine_repo, rules_repo,
+};
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::{Html, IntoResponse},
     Json,
 };
@@ -17,6 +22,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 pub async fn serve_portal() -> impl IntoResponse {
     Html(include_str!("../../web/index.html"))
@@ -73,6 +79,7 @@ pub async fn list_collectors_handler(State(state): State<AppState>) -> impl Into
 pub struct EventQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub agent_id: Option<String>,
     pub src_ip: Option<String>,
     pub service: Option<String>,
     pub action: Option<String>,
@@ -86,6 +93,7 @@ pub async fn search_events_handler(
     let filter = EventFilter {
         limit: query.limit.unwrap_or(100),
         offset: query.offset.unwrap_or(0),
+        agent_id: query.agent_id,
         src_ip: query.src_ip,
         service: query.service,
         action: query.action,
@@ -346,12 +354,16 @@ pub async fn test_rule_regex_handler(Json(payload): Json<RegexTestPayload>) -> i
 }
 
 pub async fn simulate_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let tx = state.raw_tx.clone();
+    let tx = state.canonical_tx.clone();
+    let db = state.db.clone();
     let metrics = state.metrics.clone();
     tokio::spawn(async move {
-        run_attack_simulation(tx, metrics, 250).await;
+        run_distributed_attack_simulation(tx, db, metrics, 250).await;
     });
-    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "message": "Simulation started" })))
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "message": "Multi-stage distributed simulation started" })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -418,4 +430,307 @@ pub async fn export_csv_handler(State(state): State<AppState>) -> impl IntoRespo
         ],
         csv,
     )
+}
+
+const MAX_BATCH_EVENTS: usize = 1000;
+
+pub async fn ingest_batch_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<AgentBatchPayload>,
+) -> impl IntoResponse {
+    let agent_id = payload.agent_id.trim();
+    if agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agent_id cannot be empty" })),
+        )
+            .into_response();
+    }
+    if payload.events.len() > MAX_BATCH_EVENTS {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": format!("Batch exceeds maximum of {} events", MAX_BATCH_EVENTS)
+            })),
+        )
+            .into_response();
+    }
+
+    let hostname = payload.hostname.trim();
+    let os_info = payload.os_info.trim();
+    let eps = payload.eps.unwrap_or(payload.events.len() as f64);
+    if let Err(e) = agents_repo::record_heartbeat(
+        &state.db,
+        agent_id,
+        (!hostname.is_empty()).then_some(hostname),
+        (!os_info.is_empty()).then_some(os_info),
+        payload.ip_addr.as_deref(),
+        eps,
+        Some("ONLINE"),
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let mut accepted = 0usize;
+    let mut dropped = 0usize;
+    for mut ev in payload.events {
+        ev.agent_id = Some(agent_id.to_string());
+        if ev.host.trim().is_empty() {
+            ev.host = if !hostname.is_empty() {
+                hostname.to_string()
+            } else {
+                agent_id.to_string()
+            };
+        }
+        ev.ingested_at = Utc::now();
+        match state.canonical_tx.try_send(ev) {
+            Ok(()) => {
+                state.metrics.inc_ingested();
+                accepted += 1;
+            }
+            Err(_) => {
+                state.metrics.inc_dropped();
+                dropped += 1;
+            }
+        }
+    }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "agent_id": agent_id,
+            "accepted": accepted,
+            "dropped": dropped
+        })),
+    )
+        .into_response()
+}
+
+pub async fn agent_heartbeat_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<AgentHeartbeatPayload>,
+) -> impl IntoResponse {
+    let agent_id = payload.agent_id.trim();
+    if agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agent_id cannot be empty" })),
+        )
+            .into_response();
+    }
+    match agents_repo::record_heartbeat(
+        &state.db,
+        agent_id,
+        payload.hostname.as_deref(),
+        payload.os_info.as_deref(),
+        payload.ip_addr.as_deref(),
+        payload.eps,
+        payload.status.as_deref(),
+    ) {
+        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_agents_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match agents_repo::list_agents(&state.db, agents_repo::DEFAULT_STALE_AFTER_SECS) {
+        Ok(agents) => Json(agents).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_playbooks_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let quarantined_ips = quarantine_repo::list_quarantined_ips(&state.db).unwrap_or_default();
+    Json(json!({
+        "dry_run": state.playbooks.is_dry_run(),
+        "playbooks": state.playbooks.list_views(),
+        "quarantined_ips": quarantined_ips
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PlaybookModePayload {
+    pub dry_run: bool,
+}
+
+pub async fn set_playbook_mode_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<PlaybookModePayload>,
+) -> impl IntoResponse {
+    state.playbooks.set_dry_run(payload.dry_run);
+    let _ = audit_repo::record_audit(
+        &state.db,
+        "analyst",
+        "PLAYBOOK_MODE_CHANGE",
+        "playbooks",
+        Some(json!({ "dry_run": payload.dry_run })),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "dry_run": payload.dry_run })),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct QuarantinePayload {
+    pub ip: String,
+    pub reason: Option<String>,
+    pub added_by: Option<String>,
+}
+
+pub async fn add_quarantine_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<QuarantinePayload>,
+) -> impl IntoResponse {
+    let ip = payload.ip.trim();
+    if ip.parse::<IpAddr>().is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid IP address" })),
+        )
+            .into_response();
+    }
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Manual SOC quarantine");
+    let added_by = payload
+        .added_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("analyst");
+
+    match quarantine_repo::upsert_quarantine(&state.db, ip, reason, added_by) {
+        Ok(entry) => {
+            let _ = audit_repo::record_audit(
+                &state.db,
+                added_by,
+                "QUARANTINE_IP",
+                &entry.ip,
+                Some(json!({ "reason": entry.reason })),
+            );
+            (StatusCode::CREATED, Json(entry)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn remove_quarantine_handler(
+    State(state): State<AppState>,
+    Path(ip): Path<String>,
+) -> impl IntoResponse {
+    let trimmed = ip.trim();
+    match quarantine_repo::remove_quarantine(&state.db, trimmed) {
+        Ok(true) => {
+            let _ = audit_repo::record_audit(
+                &state.db,
+                "analyst",
+                "UNQUARANTINE_IP",
+                trimmed,
+                None,
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "ip": trimmed }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "IP not found in quarantine" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IncidentReportQuery {
+    pub format: Option<String>,
+}
+
+pub async fn incident_report_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<IncidentReportQuery>,
+) -> impl IntoResponse {
+    let report = match markdown::build_incident_executive_report(&state.db, &id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Incident not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("md")
+        .trim()
+        .to_ascii_lowercase();
+    match fmt.as_str() {
+        "json" => (StatusCode::OK, Json(report)).into_response(),
+        "md" | "markdown" => {
+            let body = markdown::render_incident_report_markdown(&report);
+            let safe_id: String = id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let filename = if safe_id.is_empty() {
+                "incident_report.md".to_string()
+            } else {
+                format!("{}.md", safe_id.to_ascii_lowercase())
+            };
+            let disp = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename))
+                .unwrap_or_else(|_| {
+                    HeaderValue::from_static("attachment; filename=\"incident_report.md\"")
+                });
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/markdown; charset=utf-8"),
+                    ),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Unsupported format; expected 'md' or 'json'" })),
+        )
+            .into_response(),
+    }
 }

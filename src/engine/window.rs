@@ -69,7 +69,27 @@ impl SlidingWindowTracker {
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.buckets.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SlidingWindowTracker;
+    use chrono::Utc;
+
+    #[test]
+    fn sliding_window_counts_and_evicts() {
+        let mut tracker = SlidingWindowTracker::new(2);
+        let now = Utc::now();
+        assert_eq!(tracker.record_and_count("R1", "1.1.1.1", now, 60), 1);
+        assert_eq!(tracker.record_and_count("R1", "1.1.1.1", now, 60), 2);
+        assert_eq!(tracker.record_and_count("R1", "2.2.2.2", now, 60), 1);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.record_and_count("R1", "3.3.3.3", now, 60), 1);
+        assert_eq!(tracker.len(), 2);
+        tracker.reset("R1", "3.3.3.3");
+        assert!(tracker.len() <= 1);
     }
 }

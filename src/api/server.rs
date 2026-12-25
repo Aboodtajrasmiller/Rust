@@ -1,10 +1,10 @@
 use crate::api::{rest, ws, AppState};
 use axum::{
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde_json::json;
@@ -136,6 +136,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/test", post(rest::test_rule_regex_handler))
         .route("/api/simulate", post(rest::simulate_handler))
         .route("/api/ingest", post(rest::ingest_event_handler))
+        .route(
+            "/api/v1/ingest/batch",
+            post(rest::ingest_batch_handler).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route("/api/v1/agents/heartbeat", post(rest::agent_heartbeat_handler))
+        .route("/api/v1/agents", get(rest::list_agents_handler))
+        .route("/api/v1/playbooks", get(rest::list_playbooks_handler))
+        .route(
+            "/api/v1/playbooks/mode",
+            post(rest::set_playbook_mode_handler),
+        )
+        .route("/api/v1/quarantine", post(rest::add_quarantine_handler))
+        .route(
+            "/api/v1/quarantine/:ip",
+            delete(rest::remove_quarantine_handler),
+        )
+        .route(
+            "/api/v1/incidents/:id/report",
+            get(rest::incident_report_handler),
+        )
         .route("/api/export/markdown", get(rest::export_markdown_handler))
         .route("/api/export/csv", get(rest::export_csv_handler))
         .route("/ws/live", get(ws::ws_live_handler))
@@ -154,4 +174,17 @@ pub async fn run_api_server(state: AppState, bind_addr: &str) -> anyhow::Result<
     info!(url = %format!("http://{}", bind_addr), "Rust Sentinel Web SOC Portal listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-12"));
+        assert!(constant_time_eq(b"", b""));
+    }
 }

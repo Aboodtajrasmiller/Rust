@@ -1,0 +1,32 @@
+[
+  {
+    "id": "PB-CRIT-01",
+    "name": "Auto-Quarantine Critical Source IP",
+    "enabled": true,
+    "description": "Quarantines the external source IP and triggers an urgent webhook notification whenever a CRITICAL alert fires.",
+    "match_severity": "CRITICAL",
+    "match_rule_ids": [],
+    "match_mitre_tactics": [],
+    "actions": ["quarantine_ip", "webhook"]
+  },
+  {
+    "id": "PB-WEB-02",
+    "name": "Tag & Escalate OWASP Exploitation",
+    "enabled": true,
+    "description": "Tags correlated incidents and notifies SOC channels when OWASP web exploitation rules trigger.",
+    "match_severity": null,
+    "match_rule_ids": ["WEB-001", "WEB-002", "WEB-003", "WEB-004", "WEB-005"],
+    "match_mitre_tactics": ["Initial Access"],
+    "actions": ["tag_incident", "webhook"]
+  },
+  {
+    "id": "PB-C2-03",
+    "name": "Isolate Outbound C2 & PrivEsc Actor",
+    "enabled": true,
+    "description": "Quarantines offending actors matching Privilege Escalation, Execution, Defense Evasion, or Command & Control rules and tags the incident.",
+    "match_severity": null,
+    "match_rule_ids": ["SYS-001", "SYS-003", "EXEC-001", "NET-001", "PRIV-002", "PRIV-003", "NET-003"],
+    "match_mitre_tactics": ["Command & Control", "Privilege Escalation", "Defense Evasion"],
+    "actions": ["quarantine_ip", "tag_incident"]
+  }
+]

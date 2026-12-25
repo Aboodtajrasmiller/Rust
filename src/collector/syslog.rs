@@ -200,3 +200,30 @@ fn parse_syslog_header(body: &str) -> Option<(String, Option<String>, Option<u32
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_syslog_datagram;
+
+    #[test]
+    fn syslog_parses_rfc3164_and_rfc5424() {
+        let ev3164 = parse_syslog_datagram(
+            "<34>Dec 20 11:20:01 web01 sshd[1234]: Failed password for root from 203.0.113.5 port 22",
+            "10.0.0.1".into(),
+            "syslog-udp",
+        );
+        assert_eq!(ev3164.host.as_deref(), Some("web01"));
+        assert_eq!(ev3164.service.as_deref(), Some("sshd"));
+        assert_eq!(ev3164.pid, Some(1234));
+        assert!(ev3164.raw_message.contains("Failed password"));
+
+        let ev5424 = parse_syslog_datagram(
+            "<165>1 2026-12-20T11:20:01Z fw01 kernel - - - [meta k=\"v\"] DROP IN=eth0 SRC=198.51.100.9",
+            "10.0.0.2".into(),
+            "syslog-tcp",
+        );
+        assert_eq!(ev5424.host.as_deref(), Some("fw01"));
+        assert_eq!(ev5424.service.as_deref(), Some("kernel"));
+        assert!(ev5424.raw_message.contains("DROP IN=eth0"));
+    }
+}

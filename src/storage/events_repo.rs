@@ -8,6 +8,7 @@ use rusqlite::{params, params_from_iter, types::Value};
 pub struct EventFilter {
     pub limit: usize,
     pub offset: usize,
+    pub agent_id: Option<String>,
     pub src_ip: Option<String>,
     pub service: Option<String>,
     pub action: Option<String>,
@@ -23,10 +24,10 @@ pub fn insert_events_batch(db: &Database, events: &[CanonicalEvent]) -> Result<u
     {
         let mut stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO events (
-                id, timestamp, ingested_at, host, source_type, source_name, service,
+                id, timestamp, ingested_at, host, agent_id, source_type, source_name, service,
                 src_ip, src_port, dst_ip, dst_port, user, action, outcome,
                 http_method, http_path, http_status, http_user_agent, raw_message, raw_sha256
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         )?;
         for ev in events {
             stmt.execute(params![
@@ -34,6 +35,7 @@ pub fn insert_events_batch(db: &Database, events: &[CanonicalEvent]) -> Result<u
                 ev.timestamp.to_rfc3339(),
                 ev.ingested_at.to_rfc3339(),
                 ev.host,
+                ev.agent_id,
                 ev.source_type.to_string(),
                 ev.source_name,
                 ev.service,
@@ -72,7 +74,7 @@ pub fn count_events(db: &Database) -> Result<u64> {
 pub fn get_event_by_id(db: &Database, event_id: &str) -> Result<Option<CanonicalEvent>> {
     let conn = db.conn();
     let mut stmt = conn.prepare(
-        "SELECT id, timestamp, ingested_at, host, source_type, source_name, service,
+        "SELECT id, timestamp, ingested_at, host, agent_id, source_type, source_name, service,
                 src_ip, src_port, dst_ip, dst_port, user, action, outcome,
                 http_method, http_path, http_status, http_user_agent, raw_message, raw_sha256
          FROM events WHERE id = ?1",
@@ -87,12 +89,18 @@ pub fn get_event_by_id(db: &Database, event_id: &str) -> Result<Option<Canonical
 pub fn search_events(db: &Database, filter: &EventFilter) -> Result<Vec<CanonicalEvent>> {
     let conn = db.conn();
     let mut sql = String::from(
-        "SELECT id, timestamp, ingested_at, host, source_type, source_name, service,
+        "SELECT id, timestamp, ingested_at, host, agent_id, source_type, source_name, service,
                 src_ip, src_port, dst_ip, dst_port, user, action, outcome,
                 http_method, http_path, http_status, http_user_agent, raw_message, raw_sha256
          FROM events WHERE 1=1",
     );
     let mut bind: Vec<Value> = Vec::new();
+    if let Some(ref agent) = filter.agent_id {
+        if !agent.trim().is_empty() {
+            sql.push_str(" AND agent_id = ?");
+            bind.push(Value::Text(agent.trim().to_string()));
+        }
+    }
     if let Some(ref ip) = filter.src_ip {
         if !ip.trim().is_empty() {
             sql.push_str(" AND src_ip = ?");
@@ -116,9 +124,9 @@ pub fn search_events(db: &Database, filter: &EventFilter) -> Result<Vec<Canonica
         if !qt.is_empty() {
             let pattern = format!("%{}%", qt.to_lowercase());
             sql.push_str(
-                " AND (LOWER(raw_message) LIKE ? OR LOWER(COALESCE(src_ip,'')) LIKE ? OR LOWER(COALESCE(user,'')) LIKE ? OR LOWER(COALESCE(service,'')) LIKE ? OR LOWER(COALESCE(http_path,'')) LIKE ?)",
+                " AND (LOWER(raw_message) LIKE ? OR LOWER(COALESCE(src_ip,'')) LIKE ? OR LOWER(COALESCE(user,'')) LIKE ? OR LOWER(COALESCE(service,'')) LIKE ? OR LOWER(COALESCE(http_path,'')) LIKE ? OR LOWER(COALESCE(agent_id,'')) LIKE ?)",
             );
-            for _ in 0..5 {
+            for _ in 0..6 {
                 bind.push(Value::Text(pattern.clone()));
             }
         }
@@ -154,30 +162,31 @@ fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalEvent> {
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now())
     };
-    let source_type_str: String = r.get(4)?;
-    let outcome_opt: Option<String> = r.get(13)?;
+    let source_type_str: String = r.get(5)?;
+    let outcome_opt: Option<String> = r.get(14)?;
     Ok(CanonicalEvent {
         event_id: r.get(0)?,
         timestamp: parse_ts(r.get(1)?),
         ingested_at: parse_ts(r.get(2)?),
         host: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        agent_id: r.get(4)?,
         source_type: SourceType::from_db_str(&source_type_str),
-        source_name: r.get(5)?,
-        service: r.get(6)?,
+        source_name: r.get(6)?,
+        service: r.get(7)?,
         pid: None,
-        src_ip: r.get(7)?,
-        src_port: r.get::<_, Option<i64>>(8)?.and_then(|n| u16::try_from(n).ok()),
-        dst_ip: r.get(9)?,
-        dst_port: r.get::<_, Option<i64>>(10)?.and_then(|n| u16::try_from(n).ok()),
-        user: r.get(11)?,
-        action: r.get(12)?,
+        src_ip: r.get(8)?,
+        src_port: r.get::<_, Option<i64>>(9)?.and_then(|n| u16::try_from(n).ok()),
+        dst_ip: r.get(10)?,
+        dst_port: r.get::<_, Option<i64>>(11)?.and_then(|n| u16::try_from(n).ok()),
+        user: r.get(12)?,
+        action: r.get(13)?,
         outcome: outcome_opt.map(|s| Outcome::from_db_str(&s)),
-        http_method: r.get(14)?,
-        http_path: r.get(15)?,
-        http_status: r.get::<_, Option<i64>>(16)?.and_then(|n| u16::try_from(n).ok()),
-        http_user_agent: r.get(17)?,
-        raw_message: r.get(18)?,
-        raw_sha256: r.get(19)?,
+        http_method: r.get(15)?,
+        http_path: r.get(16)?,
+        http_status: r.get::<_, Option<i64>>(17)?.and_then(|n| u16::try_from(n).ok()),
+        http_user_agent: r.get(18)?,
+        raw_message: r.get(19)?,
+        raw_sha256: r.get(20)?,
         tags: Vec::new(),
     })
 }

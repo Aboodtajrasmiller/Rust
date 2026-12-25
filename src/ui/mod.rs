@@ -1,6 +1,6 @@
 use crate::collector::{CollectorMetrics, CollectorRegistry};
-use crate::models::{IncidentCase, SecurityAlert, Severity};
-use crate::storage::{alerts_repo, events_repo, incidents_repo, Database};
+use crate::models::{AgentRecord, IncidentCase, SecurityAlert, Severity};
+use crate::storage::{agents_repo, alerts_repo, events_repo, incidents_repo, Database};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
@@ -24,6 +24,7 @@ enum ActiveTab {
     Alerts,
     Incidents,
     Collectors,
+    Agents,
 }
 
 impl ActiveTab {
@@ -32,6 +33,7 @@ impl ActiveTab {
             ActiveTab::Alerts => 0,
             ActiveTab::Incidents => 1,
             ActiveTab::Collectors => 2,
+            ActiveTab::Agents => 3,
         }
     }
 
@@ -39,7 +41,8 @@ impl ActiveTab {
         match self {
             ActiveTab::Alerts => ActiveTab::Incidents,
             ActiveTab::Incidents => ActiveTab::Collectors,
-            ActiveTab::Collectors => ActiveTab::Alerts,
+            ActiveTab::Collectors => ActiveTab::Agents,
+            ActiveTab::Agents => ActiveTab::Alerts,
         }
     }
 }
@@ -69,10 +72,12 @@ pub async fn run_tui(
     let mut tab = ActiveTab::Alerts;
     let mut alert_state = TableState::default();
     let mut incident_state = TableState::default();
+    let mut agent_state = TableState::default();
     let mut last_tick = Instant::now();
 
     let mut alerts: Vec<SecurityAlert> = Vec::new();
     let mut incidents: Vec<IncidentCase> = Vec::new();
+    let mut agents: Vec<AgentRecord> = Vec::new();
     let mut total_events: u64 = 0;
 
     let res: anyhow::Result<()> = loop {
@@ -80,6 +85,8 @@ pub async fn run_tui(
             total_events = events_repo::count_events(&db).unwrap_or(0);
             alerts = alerts_repo::list_recent_alerts(&db, 100).unwrap_or_default();
             incidents = incidents_repo::list_incidents(&db).unwrap_or_default();
+            agents =
+                agents_repo::list_agents(&db, agents_repo::DEFAULT_STALE_AFTER_SECS).unwrap_or_default();
             last_tick = Instant::now();
         }
         let col_status = collectors.snapshot().await;
@@ -89,6 +96,10 @@ pub async fn run_tui(
         let open_inc = incidents
             .iter()
             .filter(|i| i.status.to_string() != "CLOSED")
+            .count();
+        let online_agents = agents
+            .iter()
+            .filter(|a| a.status.eq_ignore_ascii_case("ONLINE"))
             .count();
 
         terminal.draw(|f| {
@@ -104,15 +115,15 @@ pub async fn run_tui(
 
             let header_text = Line::from(vec![
                 Span::styled(
-                    " RUST SENTINEL v2.1.0 ",
+                    format!(" RUST SENTINEL v{} ", env!("CARGO_PKG_VERSION")),
                     Style::default()
                         .fg(Color::Black)
                         .bg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "  EPS: {:.1}  |  Events: {}  |  Alerts: {}  |  Open Incidents: {}  |  Dropped: {}  |  Uptime: {}s",
-                    eps, total_events, alerts.len(), open_inc, dropped, uptime_secs
+                    "  EPS: {:.1}  |  Events: {}  |  Alerts: {}  |  Incidents: {}  |  Agents: {}/{}  |  Dropped: {}  |  Up: {}s",
+                    eps, total_events, alerts.len(), open_inc, online_agents, agents.len(), dropped, uptime_secs
                 )),
             ]);
             f.render_widget(
@@ -120,7 +131,7 @@ pub async fn run_tui(
                 chunks[0],
             );
 
-            let tabs = Tabs::new(vec!["Alerts", "Incidents", "Collectors"])
+            let tabs = Tabs::new(vec!["Alerts", "Incidents", "Collectors", "Agents"])
                 .block(Block::default().borders(Borders::ALL).title("Views"))
                 .select(tab.index())
                 .highlight_style(
@@ -229,6 +240,49 @@ pub async fn run_tui(
                     .block(Block::default().borders(Borders::ALL).title("Collector Health"));
                     f.render_widget(table, chunks[2]);
                 }
+                ActiveTab::Agents => {
+                    let rows = agents.iter().map(|a| {
+                        let status_color = if a.status.eq_ignore_ascii_case("ONLINE") {
+                            Color::Green
+                        } else {
+                            Color::Red
+                        };
+                        Row::new(vec![
+                            Cell::from(a.agent_id.clone()),
+                            Cell::from(a.hostname.clone()),
+                            Cell::from(a.os_info.clone()),
+                            Cell::from(a.ip_addr.clone()),
+                            Cell::from(format!("{:.1}", a.eps)),
+                            Cell::from(a.status.clone()).style(
+                                Style::default()
+                                    .fg(status_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Cell::from(a.last_seen.format("%H:%M:%S UTC").to_string()),
+                        ])
+                    });
+                    let table = Table::new(
+                        rows,
+                        [
+                            Constraint::Length(16),
+                            Constraint::Length(22),
+                            Constraint::Length(16),
+                            Constraint::Length(15),
+                            Constraint::Length(8),
+                            Constraint::Length(10),
+                            Constraint::Min(14),
+                        ],
+                    )
+                    .header(
+                        Row::new(vec![
+                            "Agent ID", "Hostname", "OS", "IP", "EPS", "Status", "Last Seen",
+                        ])
+                        .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::White)),
+                    )
+                    .block(Block::default().borders(Borders::ALL).title("Connected Agents"))
+                    .highlight_style(Style::default().bg(Color::DarkGray));
+                    f.render_stateful_widget(table, chunks[2], &mut agent_state);
+                }
             }
 
             f.render_widget(
@@ -264,6 +318,13 @@ pub async fn run_tui(
                                     .unwrap_or(0);
                                 incident_state.select(Some(i));
                             }
+                            ActiveTab::Agents if !agents.is_empty() => {
+                                let i = agent_state
+                                    .selected()
+                                    .map(|idx| (idx + 1).min(agents.len() - 1))
+                                    .unwrap_or(0);
+                                agent_state.select(Some(i));
+                            }
                             _ => {}
                         },
                         KeyCode::Up | KeyCode::Char('k') => match tab {
@@ -280,6 +341,13 @@ pub async fn run_tui(
                                     .map(|idx| idx.saturating_sub(1))
                                     .unwrap_or(0);
                                 incident_state.select(Some(i));
+                            }
+                            ActiveTab::Agents if !agents.is_empty() => {
+                                let i = agent_state
+                                    .selected()
+                                    .map(|idx| idx.saturating_sub(1))
+                                    .unwrap_or(0);
+                                agent_state.select(Some(i));
                             }
                             _ => {}
                         },

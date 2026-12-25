@@ -1745,10 +1745,31 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
       }
 
       async function loadCollectorsAndAgents() {
-        const [colRes, agentsRes] = await Promise.all([
+        const [colRes, agentsRes, pbRes] = await Promise.all([
           apiFetch('/api/collectors').catch(() => null),
-          apiFetch('/api/v1/agents').catch(() => null)
+          apiFetch('/api/v1/agents').catch(() => null),
+          apiFetch('/api/v1/playbooks').catch(() => null)
         ]);
+        if (pbRes && pbRes.ok) {
+          const pbData = await pbRes.json();
+          if (typeof pbData.dry_run === 'boolean') {
+            state.dryRun = pbData.dry_run;
+            const cb = document.getElementById('toggle-dry-run');
+            if (cb) cb.checked = state.dryRun;
+          }
+          if (Array.isArray(pbData.playbooks) && pbData.playbooks.length) {
+            state.playbooks = pbData.playbooks.map(pb => ({
+              id: pb.id,
+              name: pb.name,
+              trigger: pb.match_severity ? `Severity >= ${pb.match_severity}` : (pb.match_mitre_tactics?.join(', ') || pb.match_rule_ids?.join(', ') || 'Rule match'),
+              action: Array.isArray(pb.actions) ? pb.actions.join(' + ') : 'audit_log',
+              runs: Number(pb.runs ?? 0)
+            }));
+          }
+          if (Array.isArray(pbData.quarantined_ips)) {
+            state.quarantinedIps = new Set(pbData.quarantined_ips.map(q => q.ip));
+          }
+        }
         if (colRes && colRes.ok) {
           const cols = await colRes.json();
           state.collectors = Array.isArray(cols) ? cols : [];
@@ -1759,10 +1780,10 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
             state.agents = ag.map(item => ({
               id: item.id || item.agent_id || item.name || 'agent',
               host: item.host || item.hostname || item.id || 'host',
-              os: item.os || item.platform || 'Linux',
-              ip: item.ip || item.addr || '127.0.0.1',
+              os: item.os_info || item.os || item.platform || 'Linux',
+              ip: item.ip_addr || item.ip || item.addr || '127.0.0.1',
               eps: Number(item.eps ?? 0),
-              status: item.status || 'Online',
+              status: item.status || 'ONLINE',
               lastSeen: item.last_seen ? formatRelTime(item.last_seen) : 'Just now'
             }));
             return true;
@@ -2158,7 +2179,7 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
         const crit = state.severityCounts.CRITICAL ?? state.alerts.filter(a => a.severity === 'CRITICAL').length;
         const high = state.severityCounts.HIGH ?? state.alerts.filter(a => a.severity === 'HIGH').length;
         const agentCount = Math.max(1, state.agents.length);
-        const onlineAgents = state.agents.filter(a => String(a.status).toLowerCase() !== 'error').length;
+        const onlineAgents = state.agents.filter(a => !['error', 'offline'].includes(String(a.status).toLowerCase())).length;
 
         animateNumber('kpi-total-events', state.totalEvents);
         document.getElementById('kpi-eps-inline').textContent = `${state.eps.toFixed(1)} EPS`;
@@ -2583,7 +2604,7 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
             <div class="flex items-center justify-between">
               <span class="font-mono text-xs font-semibold text-white">${escapeHtml(ag.id)}</span>
               <span class="flex items-center gap-1.5 text-[11px] text-zinc-400">
-                <span class="w-1.5 h-1.5 rounded-full ${String(ag.status).toLowerCase() === 'error' ? 'bg-amber-500' : 'bg-emerald-500/80'}"></span>
+                <span class="w-1.5 h-1.5 rounded-full ${['error', 'offline'].includes(String(ag.status).toLowerCase()) ? 'bg-amber-500' : 'bg-emerald-500/80'}"></span>
                 ${escapeHtml(ag.status)}
               </span>
             </div>
@@ -2764,12 +2785,16 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
       }
 
       async function exportMd(incidentId = null) {
-        if (state.mode === 'live' && !incidentId) {
+        if (state.mode === 'live') {
           try {
-            const res = await apiFetch('/api/export/markdown');
+            const url = incidentId
+              ? `/api/v1/incidents/${encodeURIComponent(incidentId)}/report?format=md`
+              : '/api/export/markdown';
+            const res = await apiFetch(url);
             if (res.ok) {
-              downloadBlob('incident_report.md', await res.blob());
-              showToast('Exported Report', 'incident_report.md downloaded from server');
+              const name = incidentId ? `${incidentId.toLowerCase()}.md` : 'incident_report.md';
+              downloadBlob(name, await res.blob());
+              showToast('Exported Report', `${name} downloaded from server`);
               return;
             }
           } catch (_) {}
@@ -3067,13 +3092,58 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
         showToast('Rules Reloaded', `${state.rules.length} MITRE rules active (demo)`);
       }
 
-      function toggleDryRun() {
-        state.dryRun = !state.dryRun;
+      async function setPlaybookDryRun(nextVal) {
+        state.dryRun = Boolean(nextVal);
         const cb = document.getElementById('toggle-dry-run');
         if (cb) cb.checked = state.dryRun;
-        addLocalAudit('analyst', 'PLAYBOOK_MODE', 'playbooks', { dry_run: state.dryRun });
+        if (state.mode === 'live') {
+          try {
+            await apiFetch('/api/v1/playbooks/mode', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ dry_run: state.dryRun })
+            });
+            loadAudit().then(renderAudit).catch(() => {});
+          } catch (_) {}
+        } else {
+          addLocalAudit('analyst', 'PLAYBOOK_MODE', 'playbooks', { dry_run: state.dryRun });
+        }
         renderKpis();
         showToast('Playbook Mode', state.dryRun ? 'Dry-Run Safe Mode active' : 'Live Enforce active');
+      }
+
+      function toggleDryRun() {
+        setPlaybookDryRun(!state.dryRun);
+      }
+
+      async function setIpQuarantine(ip, shouldQuarantine, reason = 'Manual SOC quarantine') {
+        if (!ip || ip === 'local') return;
+        if (state.mode === 'live') {
+          try {
+            const res = shouldQuarantine
+              ? await apiFetch('/api/v1/quarantine', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ip, reason })
+                })
+              : await apiFetch(`/api/v1/quarantine/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+            if (!res.ok && res.status !== 404) {
+              showToast('Quarantine Failed', `HTTP ${res.status}`);
+              return;
+            }
+            loadAudit().then(renderAudit).catch(() => {});
+          } catch (_) {}
+        } else {
+          addLocalAudit('analyst', shouldQuarantine ? 'QUARANTINE_IP' : 'UNQUARANTINE_IP', ip, { reason });
+        }
+        if (shouldQuarantine) {
+          state.quarantinedIps.add(ip);
+          showToast('IP Quarantined', `${ip} added to blocklist`);
+        } else {
+          state.quarantinedIps.delete(ip);
+          showToast('IP Released', `${ip} removed from quarantine`);
+        }
+        renderAll(false);
       }
 
       function clearAllFilters() {
@@ -3254,10 +3324,7 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
         document.getElementById('btn-quarantine-from-drawer').addEventListener('click', () => {
           const a = state.alerts.find(x => String(x.id) === String(state.selectedAlertId));
           if (!a) return;
-          state.quarantinedIps.add(a.src_ip);
-          addLocalAudit('analyst', 'QUARANTINE_IP', a.src_ip, { source: 'forensics_drawer' });
-          renderAll(false);
-          showToast('IP Quarantined', `${a.src_ip} added to blocklist`);
+          setIpQuarantine(a.src_ip, true, `Quarantined from ${a.displayId}`);
         });
 
         // Incidents export
@@ -3322,16 +3389,7 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
           const qBtn = e.target.closest('.quarantine-ip-btn');
           if (qBtn) {
             const ip = qBtn.dataset.quarantineIp;
-            if (state.quarantinedIps.has(ip)) {
-              state.quarantinedIps.delete(ip);
-              addLocalAudit('analyst', 'UNQUARANTINE_IP', ip);
-              showToast('IP Released', `${ip} removed from quarantine`);
-            } else {
-              state.quarantinedIps.add(ip);
-              addLocalAudit('analyst', 'QUARANTINE_IP', ip);
-              showToast('IP Quarantined', `${ip} blocked`);
-            }
-            renderAll(false);
+            setIpQuarantine(ip, !state.quarantinedIps.has(ip));
             return;
           }
           const ipBtn = e.target.closest('.filter-ip-btn');
@@ -3353,10 +3411,7 @@ Dec 25 07:41:19 db-node-02 sshd[9021]: Invalid user oracle from 91.240.118.172 p
           }
         });
         document.getElementById('toggle-dry-run').addEventListener('change', e => {
-          state.dryRun = e.target.checked;
-          addLocalAudit('analyst', 'PLAYBOOK_MODE', 'playbooks', { dry_run: state.dryRun });
-          renderKpis();
-          showToast('Playbook Mode', state.dryRun ? 'Dry-Run Safe Mode active' : 'Live Enforce active');
+          setPlaybookDryRun(e.target.checked);
         });
         document.getElementById('playbooks-list').addEventListener('click', e => {
           const btn = e.target.closest('.run-pb-btn');

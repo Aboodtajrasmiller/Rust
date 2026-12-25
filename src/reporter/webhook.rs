@@ -94,3 +94,56 @@ impl WebhookDispatcher {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::WebhookDispatcher;
+    use crate::models::{AlertStatus, SecurityAlert, Severity};
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    #[test]
+    fn webhook_filters_severity_and_formats_payloads() {
+        let now = Utc::now();
+        let alert = SecurityAlert {
+            id: Some(7),
+            uuid: Uuid::new_v4().to_string(),
+            event_id: "ev-7".into(),
+            timestamp: now,
+            rule_id: "SSH-001".into(),
+            rule_name: "SSH Brute Force".into(),
+            severity: Severity::High,
+            base_severity: Severity::High,
+            risk_score: 80,
+            mitre_tactic: "Credential Access".into(),
+            mitre_id: "T1110".into(),
+            src_ip: Some("203.0.113.99".into()),
+            ip_scope: Some("PUBLIC_WAN".into()),
+            ioc_label: None,
+            user: Some("root".into()),
+            source_name: "syslog-udp".into(),
+            hit_count: 5,
+            incident_id: None,
+            status: AlertStatus::New,
+            assignee: None,
+            analyst_notes: None,
+            raw_log: "Failed password for root".into(),
+            updated_at: now,
+        };
+        assert!(WebhookDispatcher::from_config("", "HIGH").is_none());
+        let discord =
+            WebhookDispatcher::from_config("https://discord.com/api/webhooks/1/a", "HIGH").unwrap();
+        assert!(discord.should_send(Severity::High));
+        assert!(discord.should_send(Severity::Critical));
+        assert!(!discord.should_send(Severity::Medium));
+        assert!(discord.build_payload(&alert).get("embeds").is_some());
+
+        let slack =
+            WebhookDispatcher::from_config("https://hooks.slack.com/services/a/b/c", "LOW")
+                .unwrap();
+        assert!(slack.build_payload(&alert).get("text").is_some());
+
+        let generic = WebhookDispatcher::from_config("https://example.com/hook", "LOW").unwrap();
+        assert!(generic.build_payload(&alert).get("alert").is_some());
+    }
+}

@@ -1,3 +1,4 @@
+pub mod agent_shipper;
 pub mod file_tailer;
 pub mod journald;
 pub mod simulator;

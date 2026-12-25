@@ -209,6 +209,8 @@ pub struct CanonicalEvent {
     pub timestamp: DateTime<Utc>,
     pub ingested_at: DateTime<Utc>,
     pub host: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub source_type: SourceType,
     pub source_name: String,
     pub service: Option<String>,
@@ -240,6 +242,7 @@ impl CanonicalEvent {
             timestamp: raw.received_at,
             ingested_at: Utc::now(),
             host: raw.host.unwrap_or_else(|| default_host.to_string()),
+            agent_id: None,
             source_type: raw.source_type,
             source_name: raw.source_name,
             service: raw.service,
@@ -363,4 +366,50 @@ pub enum WsEnvelope {
         state: String,
         message: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub hostname: String,
+    pub os_info: String,
+    pub ip_addr: String,
+    pub eps: f64,
+    pub last_seen: DateTime<Utc>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBatchPayload {
+    pub agent_id: String,
+    pub hostname: String,
+    pub os_info: String,
+    #[serde(default)]
+    pub ip_addr: Option<String>,
+    #[serde(default)]
+    pub eps: Option<f64>,
+    pub events: Vec<CanonicalEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentHeartbeatPayload {
+    pub agent_id: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub os_info: Option<String>,
+    #[serde(default)]
+    pub ip_addr: Option<String>,
+    #[serde(default)]
+    pub eps: f64,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantinedIp {
+    pub ip: String,
+    pub reason: String,
+    pub added_by: String,
+    pub created_at: DateTime<Utc>,
 }

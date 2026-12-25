@@ -41,3 +41,8 @@ cors_allowed_origins = ["http://127.0.0.1:8080", "http://localhost:8080"]
 jsonl_output = "./data/alerts.jsonl"
 webhook_url = ""
 webhook_min_severity = "HIGH"
+
+[playbooks]
+enabled = true
+dry_run = true
+playbooks_file = "./playbooks/default_playbooks.json"
